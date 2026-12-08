@@ -142,6 +142,7 @@ from sglang.srt.entrypoints.server_utils import (
     build_model_info_fields,
     build_server_info,
     set_uvicorn_logging_configs,
+    shutdown_prometheus_middleware,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
 from sglang.srt.entrypoints.systemone.protocol import (
@@ -346,7 +347,16 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        add_prometheus_middleware(
+            app,
+            offload=get_observability().enable_metrics_scrape_offload
+            or envs.SGLANG_METRICS_SCRAPE_OFFLOAD.get(),
+            cache_ttl_ms=(
+                envs.SGLANG_METRICS_SCRAPE_CACHE_TTL_MS.get()
+                if envs.SGLANG_METRICS_SCRAPE_CACHE_TTL_MS.is_set()
+                else get_observability().metrics_scrape_cache_ttl_ms
+            ),
+        )
         enable_func_timer()
         init_http_request_metrics()
 
@@ -480,6 +490,7 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
+        await shutdown_prometheus_middleware(app)
         if tool_server is not None and hasattr(tool_server, "aclose"):
             await tool_server.aclose()
         if warmup_thread is not None:

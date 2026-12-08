@@ -20,7 +20,7 @@ import os
 import re
 import tempfile
 import threading
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
 from starlette.routing import Mount
@@ -56,7 +56,54 @@ def set_prometheus_multiproc_dir():
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 
 
-def add_prometheus_middleware(app):
+def add_prometheus_middleware(
+    app,
+    *,
+    offload: Optional[bool] = None,
+    cache_ttl_ms: Optional[float] = None,
+):
+    """Mount the Prometheus `/metrics` endpoint on `app`.
+
+    When `offload` is False (default), serves `/metrics` in-process via
+    `prometheus_client.make_asgi_app` backed by
+    `CollectorRegistry(support_collectors_without_names=True)` and
+    `MultiProcessCollector`.
+
+    When `offload` is True (via `--enable-metrics-scrape-offload` or
+    `SGLANG_METRICS_SCRAPE_OFFLOAD=1`), offloads `MultiProcessCollector`
+    collection and serialization to an isolated background subprocess with a
+    short TTL cache (`cache_ttl_ms`, default 100 ms) and single-flight
+    coalescing to keep the main `asyncio` event loop unblocked.
+    """
+    use_offload = (
+        envs.SGLANG_METRICS_SCRAPE_OFFLOAD.get() if offload is None else bool(offload)
+    )
+    if use_offload:
+        from sglang.srt.observability.metrics_scrape_offload import (
+            OffloadedMetricsScraper,
+        )
+
+        ttl_ms = (
+            envs.SGLANG_METRICS_SCRAPE_CACHE_TTL_MS.get()
+            if cache_ttl_ms is None
+            else float(cache_ttl_ms)
+        )
+        scraper = OffloadedMetricsScraper(
+            multiproc_dir=os.environ.get("PROMETHEUS_MULTIPROC_DIR"),
+            cache_ttl_ms=ttl_ms,
+        )
+        metrics_route = Mount("/metrics", scraper.as_asgi_app())
+        # Workaround for 307 Redirect for /metrics
+        metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
+        app.routes.append(metrics_route)
+        if hasattr(app, "state"):
+            app.state._metrics_scrape_offloader = scraper
+        logger.info(
+            "Mounted off-loop Prometheus /metrics scraper (cache_ttl_ms=%.1f).",
+            ttl_ms,
+        )
+        return scraper
+
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
     from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
 
@@ -67,6 +114,16 @@ def add_prometheus_middleware(app):
     # Workaround for 307 Redirect for /metrics
     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")
     app.routes.append(metrics_route)
+    return None
+
+
+async def shutdown_prometheus_middleware(app) -> None:
+    """Gracefully shut down the offloaded `/metrics` subprocess if active."""
+    state = getattr(app, "state", None)
+    scraper = getattr(state, "_metrics_scrape_offloader", None)
+    if scraper is not None:
+        state._metrics_scrape_offloader = None
+        await scraper.aclose()
 
 
 class UvicornAccessLogFilter(logging.Filter):

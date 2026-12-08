@@ -172,6 +172,8 @@ POSITIONAL_FIELD_ORDER = (
     "enable_metrics",
     "enable_mfu_metrics",
     "enable_metrics_for_all_schedulers",
+    "enable_metrics_scrape_offload",
+    "metrics_scrape_cache_ttl_ms",
     "load_snapshot_publish_interval",
     "tokenizer_metrics_custom_labels_header",
     "tokenizer_metrics_allowed_custom_labels",
