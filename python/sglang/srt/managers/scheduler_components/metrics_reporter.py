@@ -34,6 +34,9 @@ from sglang.srt.observability.metrics_collector import (
     SchedulerStats,
     compute_routing_key_stats,
 )
+from sglang.srt.observability.prefill_inflight_tokens import (
+    compute_prefill_inflight_tokens,
+)
 from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
 )
@@ -869,7 +872,7 @@ class SchedulerMetricsReporter:
                 )
             else:
                 self.stats.num_running_reqs = prefill_stats.num_running_reqs
-            self._update_queue_stats(priority_enabled)
+            self._update_queue_stats(priority_enabled, active_batch=batch)
             self.stats.cache_hit_rate = cache_hit_rate
             # Refresh here too: prefill-heavy stretches can run long between
             # decode-stats ticks, and the gauge must decay rather than hold.
@@ -1077,7 +1080,7 @@ class SchedulerMetricsReporter:
             self.stats.num_running_reqs = QueueCount.from_reqs(
                 batch.reqs, priority_enabled
             )
-            self._update_queue_stats(priority_enabled)
+            self._update_queue_stats(priority_enabled, active_batch=batch)
             self.stats.gen_throughput = self.last_gen_throughput
             # cache_hit_rate is prefill-owned (per-report semantics); decode
             # ticks must not reset it, or the exported gauge reads 0 whenever
@@ -1469,7 +1472,12 @@ class SchedulerMetricsReporter:
             load.chunk_tokens if budget is None else budget
         )
 
-    def _update_queue_stats(self, priority_enabled: bool) -> None:
+    def _update_queue_stats(
+        self,
+        priority_enabled: bool,
+        *,
+        active_batch: Optional[ScheduleBatch] = None,
+    ) -> None:
         lists = self.scheduler.request_lists()
         self.stats.num_queue_reqs = QueueCount.from_reqs(
             lists[ListKind.WAITING], priority_enabled
@@ -1483,6 +1491,35 @@ class SchedulerMetricsReporter:
             self.stats.num_prefill_inflight_queue_reqs = QueueCount.from_reqs(
                 lists[ListKind.PD_SENDING], priority_enabled
             )
+            bootstrap_reqs = (
+                *lists.get(ListKind.PD_BOOTSTRAP, ()),
+                *lists.get(ListKind.PD_ROOM_WAITERS, ()),
+            )
+        else:
+            bootstrap_reqs = ()
+
+        tree_cache = getattr(self.scheduler, "tree_cache", None)
+        get_storage_span = (
+            getattr(tree_cache, "waiting_storage_span", None)
+            if tree_cache is not None
+            else None
+        )
+        batch_for_prefill = (
+            active_batch
+            if active_batch is not None
+            else getattr(self.scheduler, "running_batch", None)
+        )
+        self.stats.num_prefill_inflight_tokens = compute_prefill_inflight_tokens(
+            waiting_queue=lists[ListKind.WAITING],
+            running_batch=batch_for_prefill,
+            chunked_reqs=lists.get(ListKind.CHUNKED, ()),
+            prefill_launched_reqs=lists.get(ListKind.PREFILL_LAUNCHED, ()),
+            bootstrap_reqs=bootstrap_reqs,
+            is_decode_disagg=(
+                self.scheduler.disaggregation_mode == DisaggregationMode.DECODE
+            ),
+            get_waiting_storage_span=get_storage_span,
+        )
 
     def _update_decode_queue_stats(self, priority_enabled: bool) -> None:
         transfer_queue = self.scheduler.disagg_decode_transfer_queue.queue
@@ -1553,6 +1590,10 @@ class SchedulerMetricsReporter:
         # true idle value -- publish now instead of waiting out the window.
         gauge_stale = self.stats.num_running_reqs.total != len(
             self.scheduler.running_batch.reqs
+        ) or (
+            self.stats.num_prefill_inflight_tokens != 0
+            and not self.scheduler.waiting_queue
+            and getattr(self.scheduler, "chunked_req", None) is None
         )
         if (
             not gauge_stale
